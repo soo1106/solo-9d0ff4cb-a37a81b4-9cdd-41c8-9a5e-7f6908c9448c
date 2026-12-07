@@ -1,5 +1,9 @@
 # 实测记录（本地复现）
 
+> **2026-12 跨月换月修复的实测见 [`ROLLOVER_REPORT.md`](./ROLLOVER_REPORT.md)**
+> （旧卷 2026-11→2026-12 换月、长读并发换月 31 请求、失败注入重试 52 项断言全过、
+> 原 e2e 摘除流程回归）。本文件保留的是更早“旧月分区摘除”基线流程的实测记录。
+
 环境：`/tmp` 下由 pip 安装的 PostgreSQL 16.2 + Flask 3.1.3 + psycopg 3.3.9，
 gunicorn 23.0.0 以 `--workers 1 --threads 8` 启动，数据库为真实 PostgreSQL（非容器）。
 本沙箱无 Docker，`docker compose` 未实际执行；compose/Dockerfile 仅做 YAML/文件核对。

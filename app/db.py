@@ -13,11 +13,24 @@ DATABASE_URL = os.environ.get(
 )
 
 
+class RolloverError(RuntimeError):
+    """The month switch could not be completed; the previous registration stays."""
+
+
 def connect(autocommit: bool = True, application_name: str | None = None):
     kwargs = {"autocommit": autocommit}
     if application_name:
         kwargs["application_name"] = application_name
     return psycopg.connect(DATABASE_URL, **kwargs)
+
+
+def next_month(month: dt.date) -> dt.date:
+    """First day of the calendar month following ``month``."""
+    return (month.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
+
+
+def month_bounds(month: dt.date) -> tuple[dt.date, dt.date]:
+    return month, next_month(month)
 
 
 def wait_for_db(timeout: float = 45.0) -> None:
@@ -193,6 +206,247 @@ def get_months(conn) -> dict[str, dict]:
             "expected_rows": expected_rows,
         }
         for month, pname, role, sealed, expected_rows in rows
+    }
+
+
+def list_months(conn) -> list[dict]:
+    """All registered months, oldest first (several sealed months can coexist)."""
+    rows = conn.execute(
+        """
+        SELECT month, partition_name, role, sealed, expected_rows
+        FROM archive_months ORDER BY month
+        """
+    ).fetchall()
+    return [
+        {
+            "month": month.isoformat(),
+            "month_str": month.strftime("%Y-%m"),
+            "partition_name": pname,
+            "role": role,
+            "sealed": sealed,
+            "expected_rows": expected_rows,
+        }
+        for month, pname, role, sealed, expected_rows in rows
+    ]
+
+
+def get_current_registration(conn) -> dict | None:
+    row = conn.execute(
+        """
+        SELECT month, partition_name, role, sealed, expected_rows
+        FROM archive_months WHERE role = 'current'
+        ORDER BY month DESC LIMIT 1
+        """
+    ).fetchone()
+    if row is None:
+        return None
+    month, pname, role, sealed, expected_rows = row
+    return {
+        "month": month,
+        "month_iso": month.isoformat(),
+        "month_str": month.strftime("%Y-%m"),
+        "partition_name": pname,
+        "role": role,
+        "sealed": sealed,
+        "expected_rows": expected_rows,
+    }
+
+
+def calendar_month(conn) -> dt.date:
+    return conn.execute(
+        "SELECT date_trunc('month', current_date)::date"
+    ).fetchone()[0]
+
+
+def create_month_partition_online(conn, month: dt.date, pname: str) -> None:
+    """Create and attach the partition for ``month`` without blocking on a
+    long read of the online table.
+
+    ``CREATE TABLE ... PARTITION OF`` takes an AccessExclusiveLock on the
+    partitioned parent and therefore queues behind an open long-read
+    transaction that holds AccessShareLock on the parent.  We instead create
+    a standalone table with the same shape and attach it with
+    ``ALTER TABLE ... ATTACH PARTITION``, which only needs
+    ShareUpdateExclusiveLock on the parent and is compatible with the long
+    read (verified on PostgreSQL 16).  Runs inside the caller's transaction.
+    """
+    existing = conn.execute(
+        "SELECT to_regclass(%s)", (f"public.{pname}",)
+    ).fetchone()[0]
+    if existing is not None:
+        attached_to_parent = conn.execute(
+            """
+            SELECT 1 FROM pg_inherits
+            WHERE inhrelid = to_regclass(%s)
+              AND inhparent = 'patrol_log'::regclass
+            """,
+            (f"public.{pname}",),
+        ).fetchone()
+        if attached_to_parent is not None:
+            return  # already attached as this month's partition: idempotent
+        raise RolloverError(
+            f"分区名 {pname} 已被其他关系占用，无法挂接为 {month.strftime('%Y-%m')} "
+            "月分区；请移除或改名该表后重试换月"
+        )
+
+    conn.execute(
+        sql.SQL(
+            """
+            CREATE TABLE {} (
+                id         bigserial,
+                log_month  date NOT NULL,
+                duty       text NOT NULL,
+                shift      text NOT NULL,
+                note       text NOT NULL DEFAULT '',
+                created_at timestamptz NOT NULL DEFAULT now(),
+                PRIMARY KEY (id, log_month)
+            )
+            """
+        ).format(sql.Identifier(pname))
+    )
+    conn.execute(
+        sql.SQL(
+            "ALTER TABLE patrol_log ATTACH PARTITION {} "
+            "FOR VALUES FROM ({}) TO ({})"
+        ).format(
+            sql.Identifier(pname),
+            sql.Literal(month),
+            sql.Literal(next_month(month)),
+        )
+    )
+
+
+def rollover_to_calendar() -> dict:
+    """Switch the registered current month to the database calendar month.
+
+    The switch is one transaction guarded by a transaction-scoped advisory
+    lock: seal the outgoing (just-passed) month and freeze its reconciliation
+    baseline to the count of ALL rows already stored in its partition, create
+    and attach the new month partition (lock-safe under a long read), then
+    update/insert the month registrations.  On any error the transaction is
+    rolled back, so the last effective ``current`` registration remains in
+    place and the operator can retry.
+    """
+    conn = connect(autocommit=False, application_name="patrol_rollover")
+    try:
+        report = _rollover_in_transaction(conn)
+        conn.commit()
+        return report
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _rollover_in_transaction(conn) -> dict:
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('patrol_month_rollover'))")
+    cal_month = calendar_month(conn)
+    rows = conn.execute(
+        """
+        SELECT month, partition_name, role, sealed, expected_rows
+        FROM archive_months ORDER BY month
+        """
+    ).fetchall()
+    current_row = next((r for r in rows if r[2] == "current"), None)
+    if current_row is None:
+        raise RolloverError(
+            "archive_months 中没有 role='current' 的月份登记，无法完成换月"
+        )
+
+    reg_month, reg_pname = current_row[0], current_row[1]
+    if reg_month == cal_month:
+        status = partition_status(conn, reg_pname)
+        if not status["exists"]:
+            raise RolloverError(f"当前月分区 {reg_pname} 不存在，无法继续")
+        if not status["attached"]:
+            raise RolloverError(f"当前月分区 {reg_pname} 未挂接在线表")
+        return {
+            "switched": False,
+            "current_month": reg_month.isoformat(),
+            "calendar_month": cal_month.isoformat(),
+            "steps": [],
+        }
+    if reg_month > cal_month:
+        # The registration is ahead of the database clock; never fabricate a
+        # rollback.  Surface the state instead of mutating anything.
+        return {
+            "switched": False,
+            "current_month": reg_month.isoformat(),
+            "calendar_month": cal_month.isoformat(),
+            "steps": [],
+            "note": "登记月份晚于数据库日历月，不自动回退",
+        }
+
+    steps: list[dict] = []
+    month = reg_month
+    while month < cal_month:
+        outgoing_pname = _partition_name(month)
+        outgoing_exists = conn.execute(
+            "SELECT to_regclass(%s)", (f"public.{outgoing_pname}",)
+        ).fetchone()[0]
+        if outgoing_exists is None:
+            raise RolloverError(
+                f"待封账月份 {month.isoformat()} 的分区 {outgoing_pname} 不存在；"
+                "已保留上一次生效的月份登记"
+            )
+
+        # Reconciliation baseline = every record already入库 in this month's
+        # partition (built-in seeds plus records submitted during the month),
+        # counted straight from the partition regardless of attach state.
+        outgoing_count = conn.execute(
+            sql.SQL("SELECT count(*) FROM {}").format(
+                sql.Identifier(outgoing_pname)
+            )
+        ).fetchone()[0]
+
+        nxt = next_month(month)
+        new_pname = _partition_name(nxt)
+        create_month_partition_online(conn, nxt, new_pname)
+
+        # Seal the just-passed month and remember the full stored count.
+        conn.execute(
+            """
+            UPDATE archive_months
+               SET role = 'old', sealed = true, expected_rows = %s
+             WHERE month = %s AND role = 'current'
+            """,
+            (int(outgoing_count), month),
+        )
+        conn.execute(
+            """
+            INSERT INTO archive_months (month, partition_name, role, sealed, expected_rows)
+            VALUES (%s, %s, 'current', false, 0)
+            ON CONFLICT (month) DO UPDATE SET
+                partition_name = EXCLUDED.partition_name,
+                role = 'current',
+                sealed = false,
+                expected_rows = 0
+            """,
+            (nxt, new_pname),
+        )
+        steps.append(
+            {
+                "sealed_month": month.isoformat(),
+                "partition_name": outgoing_pname,
+                "sealed_rows": int(outgoing_count),
+                "new_current_month": nxt.isoformat(),
+                "new_partition_name": new_pname,
+            }
+        )
+        month = nxt
+
+    return {
+        "switched": True,
+        "current_month": cal_month.isoformat(),
+        "calendar_month": cal_month.isoformat(),
+        "steps": steps,
     }
 
 

@@ -27,10 +27,20 @@
 <body>
 <header>
   <h1>{{ month }} 巡检记录</h1>
-  <p>旧月已封账，数据保留在原库；此页从实际分区表直接读取。</p>
+  <p>月份已封账；数据保留在原库，此页从实际分区表直接读取。更早摘除的月份同样可按月查阅。</p>
 </header>
 <main>
   <p><a href="{{ url_for('index') }}">← 返回维护页</a></p>
+  {% if months_nav %}
+  <nav class="card" style="padding:10px 14px;margin-bottom:14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+    <span class="muted" style="font-size:12px">按月查阅：</span>
+    {% for m in months_nav %}
+      <a class="tag {{ 'ok' if m.state == 'detached' else ('warn' if m.state == 'pending' else '') }}"
+         href="{{ url_for('archive', month=m.month_str) }}"
+         style="text-decoration:none">{{ m.month_str }}{{ '（当月登记）' if m.role == 'current' else '' }}</a>
+    {% endfor %}
+  </nav>
+  {% endif %}
   <div class="card">
     <div class="meta">
       <span class="tag {{ 'ok' if state == 'detached' else ('warn' if state == 'pending' else '') }}">

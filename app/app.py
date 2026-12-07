@@ -17,6 +17,7 @@ import db
 
 DETACH_APP_NAME = "patrol_detach_worker"
 READER_APP_NAME = "patrol_reader"
+ROLLOVER_APP_NAME = "patrol_rollover"
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "patrol-maintenance-dev")
@@ -31,6 +32,17 @@ DETACH = {
     "error": None,
     "result": None,
 }
+# Last month-rollover attempt, surfaced by the page and /api/status so a
+# failed switch can be retried without losing the previous registration.
+ROLLOVER = {
+    "running": False,
+    "started": None,
+    "finished": None,
+    "result": None,  # "ok" | "error"
+    "error": None,
+    "report": None,
+}
+_rollover_state_lock = threading.Lock()
 _init_lock = threading.Lock()
 _initialized = False
 
@@ -43,6 +55,71 @@ def ensure_initialized() -> None:
         if not _initialized:
             db.initialize()
             _initialized = True
+
+
+def _rollover_status() -> dict:
+    with _rollover_state_lock:
+        return dict(ROLLOVER)
+
+
+def execute_rollover() -> dict:
+    """Run the atomic month switch and record the outcome for the UI.
+
+    Raises on failure; db.rollover_to_calendar has already rolled the
+    transaction back, so the previous current-month registration is intact.
+    """
+    with _rollover_state_lock:
+        ROLLOVER.update(
+            running=True,
+            started=time.time(),
+            finished=None,
+            result=None,
+            error=None,
+        )
+    try:
+        report = db.rollover_to_calendar()
+    except Exception as exc:  # noqa: BLE001 - surface any failure for retry
+        message = f"{type(exc).__name__}: {str(exc).splitlines()[0]}"
+        with _rollover_state_lock:
+            ROLLOVER.update(
+                running=False, finished=time.time(),
+                result="error", error=message, report=None,
+            )
+        raise
+    with _rollover_state_lock:
+        ROLLOVER.update(
+            running=False, finished=time.time(),
+            result="ok", error=None, report=report,
+        )
+    return report
+
+
+def ensure_rollover() -> dict:
+    """Converge the registered current month onto the calendar month.
+
+    Cheap read-only fast path when already aligned; otherwise perform the
+    locked atomic switch.  Raises when the switch fails (callers decide how
+    to present the retry prompt).
+    """
+    with db.connect() as conn:
+        cal_month = db.calendar_month(conn)
+        reg = db.get_current_registration(conn)
+    if reg is not None and reg["month"] >= cal_month:
+        return {
+            "switched": False,
+            "current_month": reg["month_iso"],
+            "calendar_month": cal_month.isoformat(),
+            "steps": [],
+        }
+    return execute_rollover()
+
+
+def auto_rollover_capture() -> dict | None:
+    """Best-effort convergence for read/status pages; never raises."""
+    try:
+        return ensure_rollover()
+    except Exception:  # noqa: BLE001 - error is tracked in ROLLOVER state
+        return None
 
 
 @app.before_request
@@ -188,9 +265,16 @@ def _fetch_month_rows(conn, month_str: str, partition_name: str, state: str) -> 
 
 
 def _months_view(conn) -> dict:
-    months = db.get_months(conn)
-    out = {}
-    for role, info in months.items():
+    """All registered months with live catalog/row state.
+
+    ``current`` is the single role='current' registration (the switched
+    month/partition every request must use).  ``old`` is the most recent
+    sealed month -- the detach/reconciliation target for the just-passed
+    month.  ``history`` holds earlier sealed months (e.g. a partition that
+    was detached in a previous month), still reachable via /archive.
+    """
+    items = []
+    for info in db.list_months(conn):
         status = db.partition_status(conn, info["partition_name"])
         count = None
         if status["exists"]:
@@ -199,14 +283,23 @@ def _months_view(conn) -> dict:
                     sql.Identifier(info["partition_name"])
                 )
             ).fetchone()[0]
-        out[role] = {**info, **status, "row_count": count}
-    return out
+        items.append({**info, **status, "row_count": count})
+
+    current = next((m for m in items if m["role"] == "current"), None)
+    sealed = [m for m in items if m["role"] == "old"]
+    old = max(sealed, key=lambda m: m["month"]) if sealed else None
+    history = [m for m in sealed if old is None or m["month"] != old["month"]]
+    return {"items": items, "current": current, "old": old, "history": history}
 
 
 def _status_payload(conn) -> dict:
+    # Converge a stale legacy volume onto the calendar month before reporting,
+    # so the page and polling API always expose the switched registration.
+    auto_rollover_capture()
     _cleanup_reader()
     months = _months_view(conn)
     old = months.get("old")
+    calendar_month = db.calendar_month(conn)
     with STATE_LOCK:
         reader_active = _reader_alive_locked()
         reader = {
@@ -253,6 +346,8 @@ def _status_payload(conn) -> dict:
     )
     return {
         "months": months,
+        "rollover": _rollover_status(),
+        "calendar_month": calendar_month.isoformat(),
         "reader": reader,
         "detach": detach,
         "detach_sessions": sessions,
@@ -267,9 +362,12 @@ def index():
         payload = _status_payload(conn)
         months = payload["months"]
         current = months["current"]
-        cur_rows = _fetch_month_rows(
-            conn, current["month_str"], current["partition_name"], "online"
-        )
+        if current is not None and current["exists"]:
+            cur_rows = _fetch_month_rows(
+                conn, current["month_str"], current["partition_name"], "online"
+            )
+        else:
+            cur_rows = []
     return render_template(
         "index.html", payload=payload, months=months, current_rows=cur_rows
     )
@@ -279,6 +377,63 @@ def index():
 def api_status():
     with db.connect() as conn:
         return jsonify(_status_payload(conn))
+
+
+def _rollover_form():
+    """Shared handler for the HTML form button and its aliases."""
+    try:
+        report = execute_rollover()
+    except Exception as exc:  # noqa: BLE001 - keep the page usable for retry
+        flash(
+            f"换月失败：{exc}。上一次生效的月份登记已保留，可修正后再次点击“重试换月”。",
+            "error",
+        )
+        return redirect(url_for("index"))
+    if report.get("switched"):
+        details = "；".join(
+            f"{s['sealed_month'][:7]} 封账（核对 {s['sealed_rows']} 行），"
+            f"登记 {s['new_current_month'][:7]} 分区 {s['new_partition_name']}"
+            for s in report["steps"]
+        )
+        flash(f"换月完成：{details}。", "ok")
+    else:
+        flash(
+            f"当前月份登记已是 {str(report.get('current_month'))[:7]}，"
+            "与数据库日历月一致，无需换月。",
+            "ok",
+        )
+    return redirect(url_for("index"))
+
+
+@app.post("/month/rollover")
+def month_rollover():
+    return _rollover_form()
+
+
+@app.post("/rollover")
+def rollover_alias():
+    return _rollover_form()
+
+
+@app.post("/api/rollover")
+def api_rollover():
+    try:
+        report = execute_rollover()
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(
+            {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {str(exc).splitlines()[0]}",
+                "retryable": True,
+                "rollover": _rollover_status(),
+            }
+        ), 503
+    return jsonify({"ok": True, "report": report, "rollover": _rollover_status()})
+
+
+@app.post("/api/month/rollover")
+def api_month_rollover():
+    return api_rollover()
 
 
 @app.post("/reader/start")
@@ -320,8 +475,16 @@ def reader_end():
 
 @app.post("/detach/start")
 def detach_start():
+    try:
+        ensure_rollover()
+    except Exception as exc:  # noqa: BLE001
+        flash(f"换月尚未完成，无法定位刚封账的月份：{exc}。请先在“月份换月”卡片重试。", "error")
+        return redirect(url_for("index"))
     with db.connect() as conn:
         old = _months_view(conn)["old"]
+    if old is None:
+        flash("没有可摘除的已封账月份登记。", "error")
+        return redirect(url_for("index"))
     if not old["exists"]:
         flash("旧月分区不存在或已不可用。", "error")
         return redirect(url_for("index"))
@@ -362,8 +525,16 @@ def detach_disconnect():
 
 @app.post("/detach/retry")
 def detach_retry():
+    try:
+        ensure_rollover()
+    except Exception as exc:  # noqa: BLE001
+        flash(f"换月尚未完成，无法定位刚封账的月份：{exc}。请先在“月份换月”卡片重试。", "error")
+        return redirect(url_for("index"))
     with db.connect() as conn:
         old = _months_view(conn)["old"]
+    if old is None:
+        flash("没有可重试的已封账月份登记。", "error")
+        return redirect(url_for("index"))
     if not old["exists"]:
         flash("旧月分区不存在，无法重试。", "error")
         return redirect(url_for("index"))
@@ -407,14 +578,30 @@ def log_insert():
     if not duty or not shift:
         flash("值班班组和班次不能为空。", "error")
         return redirect(url_for("index"))
+    # Month-start concurrency: every registration resolves the SAME switched
+    # current registration/partition.  The atomic rollover runs first (and is
+    # lock-safe even with an open long read); on failure the previous
+    # registration stays effective and the operator is told to retry.
+    try:
+        ensure_rollover()
+    except Exception as exc:  # noqa: BLE001
+        flash(
+            f"换月尚未成功，本条记录未写入：{exc}。请在“月份换月”卡片点击重试后再提交。",
+            "error",
+        )
+        return redirect(url_for("index"))
     with db.connect() as conn:
-        today = conn.execute("SELECT current_date").fetchone()[0]
+        current = db.get_current_registration(conn)
+        if current is None:
+            flash("缺少当前月登记，无法写入；请先重试换月。", "error")
+            return redirect(url_for("index"))
+        target_month = current["month"]
         conn.execute(
             "INSERT INTO patrol_log (log_month, duty, shift, note) "
-            "VALUES (date_trunc('month', %s)::date, %s, %s, %s)",
-            (today, duty, shift, note),
+            "VALUES (%s, %s, %s, %s)",
+            (target_month, duty, shift, note),
         )
-    flash("已写入当前月巡检记录。", "ok")
+    flash(f"已写入 {target_month.strftime('%Y-%m')} 当前月巡检记录。", "ok")
     return redirect(url_for("index"))
 
 
@@ -424,13 +611,25 @@ def archive():
     with db.connect() as conn:
         row = _lookup_month(conn, month_str)
         if row is None:
-            abort(404, description=f"没有内置月份 {month_str!r}")
+            available = ", ".join(m["month_str"] for m in db.list_months(conn)) or "无"
+            abort(404, description=f"没有月份 {month_str!r} 的登记；可查阅月份：{available}")
         month, pname, role, sealed, expected = row
         status = db.partition_status(conn, pname)
         if not status["exists"]:
             abort(410, description="该月分区不存在")
         rows = _fetch_month_rows(conn, month.isoformat(), pname, status["state"])
         source = "独立分区" if status["state"] in ("pending", "detached") else "在线表"
+        months_nav = []
+        for m in db.list_months(conn):
+            st = db.partition_status(conn, m["partition_name"])
+            months_nav.append(
+                {
+                    "month_str": m["month_str"],
+                    "role": m["role"],
+                    "state": st["state"],
+                    "attached": st["attached"],
+                }
+            )
     return render_template(
         "archive.html",
         month=month_str,
@@ -441,6 +640,7 @@ def archive():
         pending=status["pending_detach"],
         rows=rows,
         source=source,
+        months_nav=months_nav,
     )
 
 
@@ -473,9 +673,17 @@ def api_archive():
 
 @app.get("/api/current")
 def api_current():
+    try:
+        ensure_rollover()
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(
+            {"error": f"month rollover failed: {exc}", "retryable": True}
+        ), 503
     with db.connect() as conn:
         months = _months_view(conn)
         current = months["current"]
+        if current is None:
+            return jsonify({"error": "current month registration missing"}), 500
         if not current["exists"]:
             return jsonify({"error": "current partition missing"}), 500
         rows = _fetch_month_rows(conn, current["month_str"], current["partition_name"], "online")

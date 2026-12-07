@@ -17,7 +17,7 @@
     .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
     @media (max-width:820px){ .grid { grid-template-columns:1fr; } }
     section.card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-top:16px; }
-    section.card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; gap:8px; }
+    section.card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
     .tag { font-size:11px; padding:2px 8px; border-radius:999px; background:#e2e8f0; color:#334155; font-weight:600; }
     .tag.ok { background:#d1fae5; color:var(--ok); }
     .tag.warn { background:#fef3c7; color:var(--warn); }
@@ -42,6 +42,7 @@
     .flash { border-radius:8px; padding:10px 14px; margin-top:12px; border:1px solid; }
     .flash.ok { background:#ecfdf5; border-color:#99f6e4; color:#065f46; }
     .flash.error { background:#fef2f2; border-color:#fecaca; color:#991b1b; }
+    .flash.warn { background:#fffbeb; border-color:#fde68a; color:#92400e; }
     .muted { color:var(--muted); }
     .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; }
     .hint { font-size:12px; color:var(--muted); margin-top:10px; }
@@ -53,24 +54,88 @@
     .row3 { display:grid; grid-template-columns:1fr 1fr 2fr; gap:10px; }
     @media (max-width:720px){ .row3 { grid-template-columns:1fr; } }
     a { color:#1d4ed8; }
+    .rollover-banner { border-left:4px solid var(--warn); }
+    .rollover-banner.error { border-left-color:var(--bad); }
+    .rollover-banner.ok { border-left-color:var(--ok); }
   </style>
 </head>
 <body>
 <header>
   <h1>巡检日志 · 旧月分区维护</h1>
-  <p>旧月已封账；从在线表摘出分区，数据留在原库供查阅。当前月继续可查可写。</p>
-  {% if payload.reader.active or payload.detach.thread_alive %}<meta http-equiv="refresh" content="4">{% endif %}
+  <p>旧月已封账；从在线表摘出分区，数据留在原库供查阅。跨月时先换月登记，当前月继续可查可写。</p>
+  {% if payload.reader.active or payload.detach.thread_alive or payload.rollover.running %}<meta http-equiv="refresh" content="4">{% endif %}
 </header>
 <main>
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
   {% endwith %}
 
+  {# ============ 月份换月 ============ #}
+  {% set roll = payload.rollover %}
+  {% set cal_month_str = payload.calendar_month[:7] %}
+  {% set stale = months.current is none or months.current.month_str != cal_month_str %}
+  <section class="card rollover-banner {{ 'error' if roll.result == 'error' else ('ok' if roll.result == 'ok' and not stale else '') }}" id="rollover-card">
+    <h2>月份换月 · 旧数据卷结转
+      {% if roll.result == 'error' %}<span class="tag bad">换月失败 · 可重试</span>
+      {% elif roll.running %}<span class="tag warn">换月进行中</span>
+      {% elif not stale %}<span class="tag ok">已对齐 {{ cal_month_str }}</span>
+      {% else %}<span class="tag warn">待换月 {{ months.current.month_str if months.current else '无登记' }} → {{ cal_month_str }}</span>{% endif %}
+    </h2>
+    <dl class="kv">
+      <dt>登记当前月</dt>
+      <dd>
+        {% if months.current %}
+          {{ months.current.month_str }} · <span class="mono">{{ months.current.partition_name }}</span>
+          · 分区状态 {{ months.current.state }}
+        {% else %}<span class="tag bad">archive_months 无 current 登记</span>{% endif %}
+      </dd>
+      <dt>数据库日历月</dt>
+      <dd class="mono">{{ payload.calendar_month }}（{{ cal_month_str }}，以数据库 current_date 为准）</dd>
+      <dt>最近一次换月</dt>
+      <dd>
+        {% if roll.result == 'ok' %}
+          <span style="color:var(--ok);font-weight:600">成功</span>
+          {% if roll.report and roll.report.switched and roll.report.steps %}
+            ：{% for s in roll.report.steps %}{{ s.sealed_month[:7] }} 封账（核对 {{ s.sealed_rows }} 行）→ 登记 {{ s.new_current_month[:7] }}（<span class="mono">{{ s.new_partition_name }}</span>）{% if not loop.last %}；{% endif %}{% endfor %}
+          {% else %}（登记与日历月一致，幂等无操作）{% endif %}
+        {% elif roll.result == 'error' %}
+          <span style="color:var(--bad);font-weight:600">失败：{{ roll.error }}</span>
+        {% else %}尚未在本进程执行（打开本页或提交记录时会自动检查；也可手动执行）{% endif %}
+      </dd>
+    </dl>
+    {% if roll.result == 'error' %}
+    <div class="flash error">
+      换月在单个事务内完成，失败已整体回滚——上一次生效的月份登记（{{ months.current.month_str if months.current else '—' }}）和分区均保持不变。
+      排除原因后点击“重试换月”即可；重试不会重复封账或产生重复登记。
+    </div>
+    {% elif stale %}
+    <div class="flash warn">
+      检测到旧数据卷的当前月登记停留在 <strong>{{ months.current.month_str if months.current else '—' }}</strong>，
+      而数据库已进入 <strong>{{ cal_month_str }}</strong>。此时直接提交记录会因新月分区不存在/月份已封账而失败；请执行换月。
+    </div>
+    {% endif %}
+    <div class="actions">
+      <form class="inline" method="post" action="{{ url_for('month_rollover') }}">
+        <button class="primary" type="submit">{{ '重试换月' if roll.result == 'error' else '执行换月：封账刚过去的月份并登记新月分区' }}</button>
+      </form>
+      <span class="muted" style="align-self:center;font-size:12px">脚本/并发调用可用 <span class="mono">POST /api/rollover</span>（失败返回 503 与 retryable）；另有别名 <span class="mono">POST /rollover</span>。</span>
+    </div>
+    <div class="hint">
+      换月流程：① 以咨询锁串行化，重读登记；② 把刚过去的月份置为 <span class="mono">sealed/old</span>，
+      并把其分区中<strong>全部已入库记录数</strong>（内置样例 + 当月手工提交）固化为核对基数；
+      ③ 用 <span class="mono">CREATE TABLE + ATTACH PARTITION</span> 建立新月分区（只需父表 ShareUpdateExclusiveLock，
+      长读事务未结束也能完成，已实测）；④ 原子写入新月 <span class="mono">current</span> 登记。
+      月初并发的查询与登记都先收敛到同一套切换后的月份与分区。
+    </div>
+  </section>
+
+  {# ============ 主月份卡片：刚封账目标 + 当前月 ============ #}
   <div class="grid">
     {% for role in ['old', 'current'] %}
     {% set m = months[role] %}
     <section class="card">
-      <h2>{{ '旧月（已封账）' if role == 'old' else '当前月' }} · {{ m.month_str }}
+      {% if m %}
+      <h2>{{ '刚过去的月份（已封账 · 摘除核对目标）' if role == 'old' else '当前月（可写）' }} · {{ m.month_str }}
         {% if m.sealed %}<span class="tag ok">已封账</span>{% else %}<span class="tag">可写</span>{% endif %}
         {% if m.state == 'online' %}<span class="tag">在线分区</span>
         {% elif m.state == 'pending' %}<span class="tag warn">待摘除</span>
@@ -83,7 +148,8 @@
         <dd>{{ '仍挂接（在线表查询会经过它）' if m.attached and not m.pending_detach
                else ('挂接中，待摘除（在线表查询已跳过它）' if m.pending_detach
                else '已独立，不再挂接在线表') }}</dd>
-        <dt>实际行数</dt><dd>{{ m.row_count if m.row_count is not none else '—' }} / 期望 {{ m.expected_rows }}</dd>
+        <dt>实际行数 / 核对基数</dt><dd>{{ m.row_count if m.row_count is not none else '—' }} / {{ m.expected_rows }}
+          {% if role == 'old' and m.row_count is not none and m.row_count == m.expected_rows %}<span class="tag ok">核对一致</span>{% endif %}</dd>
         <dt>按月查阅</dt>
         <dd><a href="{{ url_for('archive', month=m.month_str) }}">查看 {{ m.month_str }} 原记录</a>
             · <a href="{{ url_for('api_archive', month=m.month_str) }}">JSON</a></dd>
@@ -94,11 +160,47 @@
           <button class="primary" type="submit">写一条当前月巡检记录</button>
         </form>
       </div>
-      <div class="hint">写入使用 <span class="mono">current_date</span>，即当前月分区；旧月写入被触发器拒绝。</div>
+      <div class="hint">写入月份取自换月后的 <span class="mono">archive_months.role='current'</span> 登记（与数据库日历月一致）；旧月写入被触发器拒绝。</div>
+      {% endif %}
+      {% else %}
+      <h2>{{ '旧月' if role == 'old' else '当前月' }} <span class="tag bad">缺少登记</span></h2>
+      <p class="muted">该角色暂无月份登记；请先执行月份换月或检查数据卷。</p>
       {% endif %}
     </section>
     {% endfor %}
   </div>
+
+  {# ============ 全部月份登记（含更早摘除的月份） ============ #}
+  <section class="card">
+    <h2>全部月份登记 <span class="tag">{{ months['items']|length }}</span>
+      <span class="muted" style="font-weight:400;font-size:12px">更早摘除的月份仍保留在原库，可按月查阅</span>
+    </h2>
+    <table>
+      <thead><tr><th>月份</th><th>角色</th><th>封账</th><th>分区状态</th><th class="num">实际 / 核对行数</th><th>按月查阅</th></tr></thead>
+      <tbody>
+      {% for m in months['items']|sort(attribute='month_str', reverse=true) %}
+        <tr>
+          <td><strong>{{ m.month_str }}</strong>
+            {% if m.role == 'current' %}<span class="tag">当月登记</span>{% endif %}
+            {% if m in months.history %}<span class="tag ok">更早历史</span>{% endif %}
+          </td>
+          <td>{{ '旧月（封账）' if m.role == 'old' else '当前月' }}</td>
+          <td>{{ '是' if m.sealed else '否' }}</td>
+          <td>
+            {% if m.state == 'online' %}<span class="tag">在线分区</span>
+            {% elif m.state == 'pending' %}<span class="tag warn">待摘除</span>
+            {% elif m.state == 'detached' %}<span class="tag ok">已摘除独立表</span>
+            {% else %}<span class="tag bad">缺失</span>{% endif %}
+          </td>
+          <td class="num">{{ m.row_count if m.row_count is not none else '—' }} / {{ m.expected_rows }}</td>
+          <td><a href="{{ url_for('archive', month=m.month_str) }}">原记录</a> · <a href="{{ url_for('api_archive', month=m.month_str) }}">JSON</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="6" class="muted">archive_months 暂无月份登记。</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
 
   <section class="card">
     <h2>长读事务
@@ -114,7 +216,7 @@
       </dd>
       <dt>作用</dt>
       <dd>事务开启后执行一次 <span class="mono">SELECT count(*) FROM patrol_log</span> 并保持不提交，
-          持有在线表与各分区的 AccessShareLock，用于验证摘除等待行为。</dd>
+          持有在线表与各分区的 AccessShareLock，用于验证摘除等待与换月不被长读阻塞。</dd>
     </dl>
     <div class="actions">
       <form class="inline" method="post" action="{{ url_for('reader_start') }}">
@@ -124,21 +226,21 @@
         <button type="submit" {{ 'disabled' if not payload.reader.active }}>结束长读事务</button>
       </form>
     </div>
-    <div class="hint">长读进行中时，当前月的查询与写入仍然可用；旧月可从独立分区直接按月份查阅。</div>
+    <div class="hint">长读进行中时，月份换月（ATTACH 新分区）、当前月的查询与写入仍然可用；旧月可从独立分区直接按月份查阅。</div>
   </section>
 
   <section class="card">
-    <h2>旧月分区摘除
+    <h2>刚过去月份的分区摘除
       {% if payload.completed %}<span class="tag ok">已完成</span>
       {% elif payload.detach.thread_alive %}<span class="tag warn">摘除会话进行中</span>
-      {% elif months.old.pending_detach %}<span class="tag bad">已中断 · 待完成</span>
-      {% elif not months.old.attached %}<span class="tag ok">已独立</span>
+      {% elif months.old and months.old.pending_detach %}<span class="tag bad">已中断 · 待完成</span>
+      {% elif months.old and not months.old.attached %}<span class="tag ok">已独立</span>
       {% else %}<span class="tag">未开始</span>{% endif %}
     </h2>
     <dl class="kv">
       <dt>完成判定</dt>
-      <dd>以 <span class="mono">pg_inherits</span> 为准：分区存在、已不挂接在线表、且行数与期望一致时，页面才报完成。
-          当前：{{ '已完成' if payload.completed else '未完成' }}。</dd>
+      <dd>以 <span class="mono">pg_inherits</span> 为准：分区存在、已不挂接在线表、且实际行数与换月封账时固化的核对基数
+          （该月全部已入库记录数）一致时，页面才报完成。当前：{{ '已完成' if payload.completed else '未完成' }}。</dd>
       <dt>最近一次会话</dt>
       <dd>
         {% if payload.detach.mode %}
@@ -152,7 +254,7 @@
     <div class="actions">
       <form class="inline" method="post" action="{{ url_for('detach_start') }}">
         <button class="primary" type="submit"
-          {{ 'disabled' if (not months.old.attached) or months.old.pending_detach or payload.detach.thread_alive }}>
+          {{ 'disabled' if (not months.old or (not months.old.attached)) or (months.old and months.old.pending_detach) or payload.detach.thread_alive }}>
           发起摘除（CONCURRENTLY）
         </button>
       </form>
@@ -161,8 +263,8 @@
       </form>
       <form class="inline" method="post" action="{{ url_for('detach_retry') }}">
         <button type="submit"
-          {{ 'disabled' if (not months.old.attached) or payload.detach.thread_alive }}>
-          重试摘除{{ '（FINALIZE）' if months.old.pending_detach else '（CONCURRENTLY）' }}
+          {{ 'disabled' if (not months.old or (not months.old.attached)) or payload.detach.thread_alive }}>
+          重试摘除{{ '（FINALIZE）' if months.old and months.old.pending_detach else '（CONCURRENTLY）' }}
         </button>
       </form>
     </div>
@@ -170,6 +272,7 @@
       重试规则：中断后分区处于待摘除状态，重试以 <span class="mono">FINALIZE</span> 完成；
       FINALIZE 需要旧月分区的 AccessExclusiveLock，因此页面要求先结束长读事务，
       避免旧月直查被阻塞。未中断的普通重试仍走 CONCURRENTLY，长读可继续。
+      更早月份（如上上月）的摘除不受本流程影响，始终可在上方“全部月份登记”中按月查阅。
     </div>
   </section>
 
@@ -194,7 +297,7 @@
   </section>
 
   <section class="card">
-    <h2>当前月记录 · {{ months.current.month_str }} <span class="tag">{{ current_rows|length }} 行</span></h2>
+    <h2>当前月记录 · {{ months.current.month_str if months.current else '—' }} <span class="tag">{{ current_rows|length }} 行</span></h2>
     <table>
       <thead><tr><th>ID</th><th>日期</th><th>班组</th><th>班次</th><th>备注</th><th>写入时间</th></tr></thead>
       <tbody>
